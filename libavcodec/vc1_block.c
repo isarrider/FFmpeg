@@ -2892,9 +2892,11 @@ static void vc1_decode_b_blocks(VC1Context *v)
         init_block_index(v);
         /* Direct mode reads the co-located motion vectors of the next picture,
          * and in a field picture its field flags: field direct mode needs the
-         * next picture to be a field picture, so it wrote mv_f_next. */
+         * next picture to be a field picture, so it wrote mv_f_next. Both
+         * are stored in rows that match its progress, see ff_vc1_ref_progress(). */
         if (s->next_pic.ptr)
-            ff_vc1_await_ref(v, &s->next_pic, s->mb_y * 16 + 15);
+            ff_thread_progress_await(&s->next_pic.ptr->progress,
+                                     s->mb_y + v->mb_off / s->mb_stride);
         for (; s->mb_x < s->mb_width; s->mb_x++) {
             update_block_index(s);
 
@@ -2953,7 +2955,7 @@ static void vc1_decode_skip_blocks(VC1Context *v)
         s->mb_x = 0;
         init_block_index(v);
         update_block_index(s);
-        ff_vc1_await_ref(v, &s->last_pic, s->mb_y * 16 + 15);
+        ff_vc1_await_ref(v, &s->last_pic, s->mb_y * 16 + 15, -1);
         memcpy(s->dest[0], s->last_pic.data[0] + s->mb_y * 16 * s->linesize,   s->linesize   * 16);
         memcpy(s->dest[1], s->last_pic.data[1] + s->mb_y *  8 * s->uvlinesize, s->uvlinesize *  8);
         memcpy(s->dest[2], s->last_pic.data[2] + s->mb_y *  8 * s->uvlinesize, s->uvlinesize *  8);

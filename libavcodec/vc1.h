@@ -469,9 +469,24 @@ void ff_vc1_interp_mc(VC1Context *v);
 
 /**
  * Frame threading. A reference picture reports its progress in macroblock
- * rows of the frame (16 luma lines); a picture that reads it waits for the
- * rows it is about to touch. A field picture reports while it decodes its
- * second field, when the rows of both fields are there.
+ * rows; a picture that reads it waits for the rows it is about to touch.
+ *
+ * A frame-coded picture reports the rows of the frame. A field-coded picture
+ * reports the rows of the field it decodes first, and then, counted on from
+ * mb_height / 2, the rows of its second field:
+ *
+ *    frame-coded, mb_height = 2h         field-coded, h MB rows per field
+ *   +---------------------+             +---------------------+
+ *   | row 0        -> 0   |             | first field row r   |  -> r
+ *   | row 1        -> 1   |             | second field row r  |  -> h + r
+ *   |  ...                |             |  (fields interleave |
+ *   | row 2h - 1   -> 2h-1|             |   line by line)     |
+ *   +---------------------+             +---------------------+
+ *
+ * So a picture that only reads the first field of a field-coded reference
+ * does not wait for its second field. In both cases, progress n also covers
+ * row n of the motion vector arrays, which store the second field of a
+ * field picture from row mb_height / 2 on, as direct mode reads them.
  */
 
 /**
@@ -498,36 +513,77 @@ static av_always_inline void ff_vc1_report_row(VC1Context *v)
         s->mb_y < VC1_PROGRESS_LAG ||
         !(s->avctx->active_thread_type & FF_THREAD_FRAME))
         return;
-    if (!v->field_mode) {
-        row = s->mb_y - VC1_PROGRESS_LAG;
-        /* Concealment also fills in a missing slice, so nothing below one is
-         * reported before the picture ends. */
-        if (row != v->progress_row + 1)
-            return;
-    } else if (v->second_field) { // field row y covers frame rows 2y and 2y + 1
-        row = 2 * (s->mb_y - VC1_PROGRESS_LAG) + 1;
-    } else
+    row = s->mb_y - VC1_PROGRESS_LAG;
+    if (v->field_mode && v->second_field)
+        row += s->mb_height >> 1;
+    /* Concealment also fills in a missing slice, so nothing below one is
+     * reported before the picture ends. */
+    if (row != v->progress_row + 1)
         return;
     v->progress_row = row;
     ff_thread_progress_report(&s->cur_pic.ptr->progress, row);
 }
 
 /**
+ * Report the last rows of the first field of a field picture, which
+ * ff_vc1_report_row() could not, once its second field starts.
+ */
+static av_always_inline void ff_vc1_report_first_field(VC1Context *v)
+{
+    const MpegEncContext *s = &v->s;
+    const int last = (s->mb_height >> 1) - 1;
+
+    if (!s->cur_pic.reference || s->er.error_occurred ||
+        !(s->avctx->active_thread_type & FF_THREAD_FRAME) ||
+        v->progress_row != FFMAX(last - VC1_PROGRESS_LAG, -1))
+        return;
+    v->progress_row = last;
+    ff_thread_progress_report(&s->cur_pic.ptr->progress, last);
+}
+
+/**
+ * Get the progress a reference picture has to have reported before a line
+ * of it may be read.
+ * @param line  luma line, as the current picture addresses it
+ * @param field -1 if line is a line of the frame, else the parity of the
+ *              field it is a line of
+ */
+static av_always_inline int ff_vc1_ref_progress(const MpegEncContext *s,
+                                                const MPVPicture *ref,
+                                                int line, int field)
+{
+    /* A block above the picture reads its first line through edge emulation;
+     * row -1 is the initial progress and would not wait at all. */
+    line = FFMAX(line, 0);
+    if (!ref->field_picture) {
+        return (field < 0 ? line : 2 * line + field) >> 4;
+    } else {
+        const int h           = s->mb_height >> 1;
+        const int first_field = !(ref->f->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST);
+
+        if (field < 0)                  // both fields down to this frame line
+            return h + (line >> 5);
+        if (field == first_field)
+            return FFMIN(line >> 4, h - 1);
+        return h + (line >> 4);
+    }
+}
+
+/**
  * Wait until a reference picture is final down to a line.
  * @param last_line lowest luma line about to be read, as the current picture
  *                  addresses it (a field line in a field picture)
+ * @param field     in a field picture, the parity of the field it is read from
  */
 static av_always_inline void ff_vc1_await_ref(const VC1Context *v,
                                               const MPVWorkPicture *ref,
-                                              int last_line)
+                                              int last_line, int field)
 {
     if (ref->ptr == v->s.cur_pic.ptr) // second field reading the first one
         return;
-    if (v->field_mode)
-        last_line = 2 * last_line + 1;
-    /* A block above the picture reads its first line through edge emulation;
-     * row -1 is the initial progress and would not wait at all. */
-    ff_thread_progress_await(&ref->ptr->progress, FFMAX(last_line, 0) >> 4);
+    ff_thread_progress_await(&ref->ptr->progress,
+                             ff_vc1_ref_progress(&v->s, ref->ptr, last_line,
+                                                 v->field_mode ? field : -1));
 }
 
 #endif /* AVCODEC_VC1_H */
