@@ -178,6 +178,7 @@ void ff_vc1_mc_1mv(VC1Context *v, int dir)
     int v_edge_pos = s->v_edge_pos >> v->field_mode;
     int i;
     const uint8_t (*luty)[256], (*lutuv)[256];
+    const MPVWorkPicture *ref;
     int use_ic;
     int interlace;
     int linesize, uvlinesize;
@@ -219,6 +220,7 @@ void ff_vc1_mc_1mv(VC1Context *v, int dir)
     }
     if (!dir) {
         if (v->field_mode && (v->cur_field_type != v->ref_field_type[dir]) && v->second_field) {
+            ref  = &s->cur_pic;
             srcY = s->cur_pic.data[0];
             srcU = s->cur_pic.data[1];
             srcV = s->cur_pic.data[2];
@@ -227,6 +229,7 @@ void ff_vc1_mc_1mv(VC1Context *v, int dir)
             use_ic = *v->curr_use_ic;
             interlace = 1;
         } else {
+            ref  = &s->last_pic;
             srcY = s->last_pic.data[0];
             srcU = s->last_pic.data[1];
             srcV = s->last_pic.data[2];
@@ -236,6 +239,7 @@ void ff_vc1_mc_1mv(VC1Context *v, int dir)
             interlace = v->last_interlaced;
         }
     } else {
+        ref  = &s->next_pic;
         srcY = s->next_pic.data[0];
         srcU = s->next_pic.data[1];
         srcV = s->next_pic.data[2];
@@ -271,6 +275,9 @@ void ff_vc1_mc_1mv(VC1Context *v, int dir)
             uvsrc_y = av_clip(uvsrc_y, -8, s->avctx->coded_height >> 1);
         }
     }
+
+    /* the 16 luma lines plus filter taps, the 8 chroma lines plus one */
+    ff_vc1_await_ref(v, ref, FFMAX(src_y + 20, 2 * uvsrc_y + 22));
 
     srcY += src_y   * s->linesize   + src_x;
     srcU += uvsrc_y * s->uvlinesize + uvsrc_x;
@@ -458,6 +465,7 @@ void ff_vc1_mc_4mv_luma(VC1Context *v, int n, int dir, int avg)
     int fieldmv = (v->fcm == ILACE_FRAME) ? v->blk_mv_type[s->block_index[n]] : 0;
     int v_edge_pos = s->v_edge_pos >> v->field_mode;
     const uint8_t (*luty)[256];
+    const MPVWorkPicture *ref;
     int use_ic;
     int interlace;
     int linesize;
@@ -474,17 +482,20 @@ void ff_vc1_mc_4mv_luma(VC1Context *v, int n, int dir, int avg)
 
     if (!dir) {
         if (v->field_mode && (v->cur_field_type != v->ref_field_type[dir]) && v->second_field) {
+            ref  = &s->cur_pic;
             srcY = s->cur_pic.data[0];
             luty = v->curr_luty;
             use_ic = *v->curr_use_ic;
             interlace = 1;
         } else {
+            ref  = &s->last_pic;
             srcY = s->last_pic.data[0];
             luty = v->last_luty;
             use_ic = v->last_use_ic;
             interlace = v->last_interlaced;
         }
     } else {
+        ref  = &s->next_pic;
         srcY = s->next_pic.data[0];
         luty = v->next_luty;
         use_ic = v->next_use_ic;
@@ -552,6 +563,9 @@ void ff_vc1_mc_4mv_luma(VC1Context *v, int n, int dir, int avg)
         else
             src_y = av_clip(src_y, -18, s->avctx->coded_height + 1);
     }
+
+    /* 8 lines plus filter taps, every other line for a field MV */
+    ff_vc1_await_ref(v, ref, src_y + (13 << fieldmv) + 2);
 
     srcY += src_y * s->linesize + src_x;
     if (v->field_mode && v->ref_field_type[dir])
@@ -641,6 +655,7 @@ void ff_vc1_mc_4mv_chroma(VC1Context *v, int dir)
     int chroma_ref_type;
     int v_edge_pos = s->v_edge_pos >> v->field_mode;
     const uint8_t (*lutuv)[256];
+    const MPVWorkPicture *ref;
     int use_ic;
     int interlace;
     int uvlinesize;
@@ -698,12 +713,14 @@ void ff_vc1_mc_4mv_chroma(VC1Context *v, int dir)
 
     if (!dir) {
         if (v->field_mode && (v->cur_field_type != chroma_ref_type) && v->second_field) {
+            ref  = &s->cur_pic;
             srcU = s->cur_pic.data[1];
             srcV = s->cur_pic.data[2];
             lutuv = v->curr_lutuv;
             use_ic = *v->curr_use_ic;
             interlace = 1;
         } else {
+            ref  = &s->last_pic;
             srcU = s->last_pic.data[1];
             srcV = s->last_pic.data[2];
             lutuv = v->last_lutuv;
@@ -711,6 +728,7 @@ void ff_vc1_mc_4mv_chroma(VC1Context *v, int dir)
             interlace = v->last_interlaced;
         }
     } else {
+        ref  = &s->next_pic;
         srcU = s->next_pic.data[1];
         srcV = s->next_pic.data[2];
         lutuv = v->next_lutuv;
@@ -722,6 +740,8 @@ void ff_vc1_mc_4mv_chroma(VC1Context *v, int dir)
         av_log(v->s.avctx, AV_LOG_ERROR, "Referenced frame missing.\n");
         return;
     }
+
+    ff_vc1_await_ref(v, ref, 2 * uvsrc_y + 22);
 
     srcU += uvsrc_y * s->uvlinesize + uvsrc_x;
     srcV += uvsrc_y * s->uvlinesize + uvsrc_x;
@@ -852,6 +872,7 @@ void ff_vc1_mc_4mv_chroma4(VC1Context *v, int dir, int dir2, int avg)
     int interlace;
     int uvlinesize;
     const uint8_t (*lutuv)[256];
+    const MPVWorkPicture *ref;
 
     if (CONFIG_GRAY && s->avctx->flags & AV_CODEC_FLAG_GRAY)
         return;
@@ -880,12 +901,14 @@ void ff_vc1_mc_4mv_chroma4(VC1Context *v, int dir, int dir2, int avg)
         else
             uvsrc_y = av_clip(uvsrc_y, -8, s->avctx->coded_height >> 1);
         if (i < 2 ? dir : dir2) {
+            ref = &s->next_pic;
             srcU = s->next_pic.data[1];
             srcV = s->next_pic.data[2];
             lutuv  = v->next_lutuv;
             use_ic = v->next_use_ic;
             interlace = v->next_interlaced;
         } else {
+            ref = &s->last_pic;
             srcU = s->last_pic.data[1];
             srcV = s->last_pic.data[2];
             lutuv  = v->last_lutuv;
@@ -894,6 +917,8 @@ void ff_vc1_mc_4mv_chroma4(VC1Context *v, int dir, int dir2, int avg)
         }
         if (!srcU)
             return;
+        /* 4 chroma lines plus one, every other line for a field MV */
+        ff_vc1_await_ref(v, ref, 2 * uvsrc_y + (12 << fieldmv) + 2);
         srcU += uvsrc_y * s->uvlinesize + uvsrc_x;
         srcV += uvsrc_y * s->uvlinesize + uvsrc_x;
         uvmx_field[i] = (uvmx_field[i] & 3) << 1;
@@ -1055,6 +1080,8 @@ void ff_vc1_interp_mc(VC1Context *v)
             uvsrc_y = av_clip(uvsrc_y,  -8, s->avctx->coded_height >> 1);
         }
     }
+
+    ff_vc1_await_ref(v, &s->next_pic, FFMAX(src_y + 20, 2 * uvsrc_y + 22));
 
     srcY += src_y   * s->linesize   + src_x;
     srcU += uvsrc_y * s->uvlinesize + uvsrc_x;

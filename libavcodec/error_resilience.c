@@ -789,11 +789,11 @@ static int is_intra_more_likely(ERContext *s)
                 if (s->avctx->codec_id == AV_CODEC_ID_H264) {
                     // FIXME
                 } else {
-                    ff_thread_progress_await(s->last_pic.progress, mb_y);
+                    // the second SAD reads the row below too
+                    ff_thread_progress_await(s->last_pic.progress, mb_y + 1);
                 }
                 is_intra_likely += s->sad(NULL, last_mb_ptr, mb_ptr,
                                           linesize[0], 16);
-                // FIXME need await_progress() here
                 is_intra_likely -= s->sad(NULL, last_mb_ptr,
                                           last_mb_ptr + linesize[0] * 16,
                                           linesize[0], 16);
