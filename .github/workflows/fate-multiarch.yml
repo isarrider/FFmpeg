@@ -53,15 +53,15 @@ jobs:
             full: true
           - arch: armv7
             runner: ubuntu-24.04
-            packages: gcc-arm-linux-gnueabihf qemu-user
+            packages: gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user
             configure: --enable-cross-compile --cross-prefix=arm-linux-gnueabihf- --arch=arm --cpu=cortex-a53 --target-os=linux --target-exec="qemu-arm -L /usr/arm-linux-gnueabihf"
           - arch: riscv64
             runner: ubuntu-24.04
-            packages: gcc-riscv64-linux-gnu qemu-user
+            packages: gcc-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user
             configure: --enable-cross-compile --cross-prefix=riscv64-linux-gnu- --arch=riscv64 --target-os=linux --target-exec="qemu-riscv64 -L /usr/riscv64-linux-gnu"
           - arch: s390x
             runner: ubuntu-24.04
-            packages: gcc-s390x-linux-gnu qemu-user
+            packages: gcc-s390x-linux-gnu libc6-dev-s390x-cross qemu-user
             configure: --enable-cross-compile --cross-prefix=s390x-linux-gnu- --arch=s390x --target-os=linux --target-exec="qemu-s390x -L /usr/s390x-linux-gnu"
           - arch: tsan
             runner: ubuntu-24.04
