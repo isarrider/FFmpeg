@@ -2499,6 +2499,24 @@ static int vc1_decode_b_mb_intfr(VC1Context *v)
     return 0;
 }
 
+/**
+ * Mark the slice as damaged up to the current macroblock. Concealment only
+ * writes into damaged macroblocks, so the rows already reported to other
+ * frame threads are marked as decoded. The damage then starts a slice of its
+ * own, which keeps the backward marking of errors out of those rows.
+ */
+static void vc1_er_add_error(VC1Context *v, int start_mb_y)
+{
+    MpegEncContext *const s = &v->s;
+    const int keep = v->progress_row + 1;
+
+    if (!v->field_mode && v->progress_row >= 0 && keep > start_mb_y) {
+        ff_er_add_slice(&s->er, 0, start_mb_y, s->mb_width - 1, keep - 1, ER_MB_END);
+        start_mb_y = keep;
+    }
+    ff_er_add_slice(&s->er, 0, start_mb_y, s->mb_x, s->mb_y, ER_MB_ERROR);
+}
+
 /** Decode blocks of I-frame
  */
 static void vc1_decode_i_blocks(VC1Context *v)
@@ -2594,7 +2612,7 @@ static void vc1_decode_i_blocks(VC1Context *v)
                 ff_vc1_i_loop_filter(v);
 
             if (get_bits_left(&v->gb) < 0) {
-                ff_er_add_slice(&s->er, 0, 0, s->mb_x, s->mb_y, ER_MB_ERROR);
+                vc1_er_add_error(v, 0);
                 av_log(s->avctx, AV_LOG_ERROR, "Bits overconsumption: %i > %i\n",
                        get_bits_count(&v->gb), v->gb.size_in_bits);
                 return;
@@ -2607,6 +2625,7 @@ static void vc1_decode_i_blocks(VC1Context *v)
         }
 
         s->first_slice_line = 0;
+        ff_vc1_report_row(v);
     }
 
     /* This is intentionally mb_height and not end_mb_y - unlike in advanced
@@ -2681,7 +2700,7 @@ static int vc1_decode_i_blocks_adv(VC1Context *v)
             if (v->fieldtx_is_raw)
                 v->fieldtx_plane[mb_pos] = get_bits1(gb);
             if (get_bits_left(gb) <= 1) {
-                ff_er_add_slice(&s->er, 0, s->start_mb_y, s->mb_x, s->mb_y, ER_MB_ERROR);
+                vc1_er_add_error(v, s->start_mb_y);
                 return 0;
             }
 
@@ -2729,7 +2748,7 @@ static int vc1_decode_i_blocks_adv(VC1Context *v)
 
             if (get_bits_left(gb) < 0) {
                 // TODO: may need modification to handle slice coding
-                ff_er_add_slice(&s->er, 0, s->start_mb_y, s->mb_x, s->mb_y, ER_MB_ERROR);
+                vc1_er_add_error(v, s->start_mb_y);
                 av_log(s->avctx, AV_LOG_ERROR, "Bits overconsumption: %i > %i\n",
                        get_bits_count(gb), gb->size_in_bits);
                 return 0;
@@ -2740,6 +2759,7 @@ static int vc1_decode_i_blocks_adv(VC1Context *v)
             inc_blk_idx(v->cur_blk_idx);
         }
         s->first_slice_line = 0;
+        ff_vc1_report_row(v);
     }
 
     ff_er_add_slice(&s->er, 0, s->start_mb_y << v->field_mode, s->mb_width - 1,
@@ -2789,7 +2809,7 @@ static void vc1_decode_p_blocks(VC1Context *v)
 
             if (v->fcm == ILACE_FIELD || (v->fcm == PROGRESSIVE && v->mv_type_is_raw) || v->skip_is_raw)
                 if (get_bits_left(&v->gb) < 1) {
-                    ff_er_add_slice(&s->er, 0, s->start_mb_y, s->mb_x, s->mb_y, ER_MB_ERROR);
+                    vc1_er_add_error(v, s->start_mb_y);
                     return;
                 }
 
@@ -2808,7 +2828,7 @@ static void vc1_decode_p_blocks(VC1Context *v)
             }
             if (ret < 0 || get_bits_left(&v->gb) < 0 || get_bits_count(&v->gb) < 0) {
                 // TODO: may need modification to handle slice coding
-                ff_er_add_slice(&s->er, 0, s->start_mb_y, s->mb_x, s->mb_y, ER_MB_ERROR);
+                vc1_er_add_error(v, s->start_mb_y);
                 av_log(s->avctx, AV_LOG_ERROR, "Error or Bits overconsumption: %i > %i at %ix%i\n",
                        get_bits_count(&v->gb), v->gb.size_in_bits, s->mb_x, s->mb_y);
                 return;
@@ -2831,6 +2851,7 @@ static void vc1_decode_p_blocks(VC1Context *v)
                 v->luma_mv - s->mb_stride,
                 sizeof(v->luma_mv_base[0]) * 2 * s->mb_stride);
         s->first_slice_line = 0;
+        ff_vc1_report_row(v);
     }
     ff_er_add_slice(&s->er, 0, s->start_mb_y << v->field_mode, s->mb_width - 1,
                     (s->end_mb_y << v->field_mode) - 1, ER_MB_END);
@@ -2869,6 +2890,11 @@ static void vc1_decode_b_blocks(VC1Context *v)
     for (s->mb_y = s->start_mb_y; s->mb_y < s->end_mb_y; s->mb_y++) {
         s->mb_x = 0;
         init_block_index(v);
+        /* Direct mode reads the co-located motion vectors of the next picture,
+         * and in a field picture its field flags: field direct mode needs the
+         * next picture to be a field picture, so it wrote mv_f_next. */
+        if (s->next_pic.ptr)
+            ff_vc1_await_ref(v, &s->next_pic, s->mb_y * 16 + 15);
         for (; s->mb_x < s->mb_width; s->mb_x++) {
             update_block_index(s);
 
@@ -2927,10 +2953,12 @@ static void vc1_decode_skip_blocks(VC1Context *v)
         s->mb_x = 0;
         init_block_index(v);
         update_block_index(s);
+        ff_vc1_await_ref(v, &s->last_pic, s->mb_y * 16 + 15);
         memcpy(s->dest[0], s->last_pic.data[0] + s->mb_y * 16 * s->linesize,   s->linesize   * 16);
         memcpy(s->dest[1], s->last_pic.data[1] + s->mb_y *  8 * s->uvlinesize, s->uvlinesize *  8);
         memcpy(s->dest[2], s->last_pic.data[2] + s->mb_y *  8 * s->uvlinesize, s->uvlinesize *  8);
         s->first_slice_line = 0;
+        ff_vc1_report_row(v);
     }
 }
 

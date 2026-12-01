@@ -42,6 +42,7 @@
 #include "msmpeg4_vc1_data.h"
 #include "profiles.h"
 #include "simple_idct.h"
+#include "thread.h"
 #include "vc1.h"
 #include "vc1data.h"
 #include "vc1_vlc_data.h"
@@ -49,6 +50,8 @@
 #include "libavutil/avassert.h"
 #include "libavutil/imgutils.h"
 #include "libavutil/mem.h"
+#include "libavutil/pixdesc.h"
+#include "libavutil/refstruct.h"
 #include "libavutil/thread.h"
 
 
@@ -403,16 +406,22 @@ static av_cold int vc1_decode_init_alloc_tables(VC1Context *v)
     if (!v->blk_mv_type_base)
         return AVERROR(ENOMEM);
     v->blk_mv_type      = v->blk_mv_type_base + s->b8_stride + 1;
-    v->mv_f_base        = av_mallocz(2 * (s->b8_stride * (mb_height * 2 + 1) + s->mb_stride * (mb_height + 1) * 2));
+    v->mv_f_size        = 2 * (s->b8_stride * (mb_height * 2 + 1) + s->mb_stride * (mb_height + 1) * 2);
+    v->mv_f_base        = av_mallocz(v->mv_f_size);
     if (!v->mv_f_base)
         return AVERROR(ENOMEM);
     v->mv_f[0]          = v->mv_f_base + s->b8_stride + 1;
     v->mv_f[1]          = v->mv_f[0] + (s->b8_stride * (mb_height * 2 + 1) + s->mb_stride * (mb_height + 1) * 2);
-    v->mv_f_next_base   = av_mallocz(2 * (s->b8_stride * (mb_height * 2 + 1) + s->mb_stride * (mb_height + 1) * 2));
+    v->mv_f_next_base   = av_mallocz(v->mv_f_size);
     if (!v->mv_f_next_base)
         return AVERROR(ENOMEM);
     v->mv_f_next[0]     = v->mv_f_next_base + s->b8_stride + 1;
     v->mv_f_next[1]     = v->mv_f_next[0] + (s->b8_stride * (mb_height * 2 + 1) + s->mb_stride * (mb_height + 1) * 2);
+    /* the same layout as the first half of mv_f_base */
+    v->mv_f_pool        = av_refstruct_pool_alloc(v->mv_f_size / 2 + s->b8_stride + 1,
+                                                  AV_REFSTRUCT_POOL_FLAG_ZERO_EVERY_TIME);
+    if (!v->mv_f_pool)
+        return AVERROR(ENOMEM);
 
     if (s->avctx->codec_id == AV_CODEC_ID_WMV3IMAGE || s->avctx->codec_id == AV_CODEC_ID_VC1IMAGE) {
         for (i = 0; i < 4; i++)
@@ -448,7 +457,11 @@ static enum AVPixelFormat vc1_get_format(AVCodecContext *avctx)
 
 static void vc1_decode_reset(AVCodecContext *avctx);
 
-av_cold int ff_vc1_decode_init(AVCodecContext *avctx)
+/**
+ * @param negotiate_format 0 keeps avctx->pix_fmt: a frame thread copy takes
+ *                         it from the thread before it
+ */
+static av_cold int vc1_init_context(AVCodecContext *avctx, int negotiate_format)
 {
     VC1Context *const v = avctx->priv_data;
     MpegEncContext *const s = &v->s;
@@ -462,7 +475,8 @@ av_cold int ff_vc1_decode_init(AVCodecContext *avctx)
     if (ret < 0)
         return ret;
 
-    avctx->pix_fmt = vc1_get_format(avctx);
+    if (negotiate_format)
+        avctx->pix_fmt = vc1_get_format(avctx);
 
     ret = ff_mpv_common_init(s);
     if (ret < 0)
@@ -474,6 +488,11 @@ av_cold int ff_vc1_decode_init(AVCodecContext *avctx)
         return ret;
     }
     return 0;
+}
+
+av_cold int ff_vc1_decode_init(AVCodecContext *avctx)
+{
+    return vc1_init_context(avctx, 1);
 }
 
 av_cold void ff_vc1_init_transposed_scantables(VC1Context *v)
@@ -594,6 +613,7 @@ av_cold void ff_vc1_init_common(VC1Context *v)
     /* defaults */
     v->pq      = -1;
     v->mvrange = 0; /* 7.1.1.18, p80 */
+    v->progress_row = -1; // MSS2 decodes blocks without vc1_decode_frame()
 
     s->avctx->chroma_sample_location = AVCHROMA_LOC_LEFT;
     s->out_format      = FMT_H263;
@@ -731,7 +751,12 @@ static av_cold int vc1_decode_init(AVCodecContext *avctx)
             return AVERROR_PATCHWELCOME;
         }
     }
-    return 0;
+
+    /* The picture pool is shared by all frame threads and is only handed to
+     * a thread copy while the codec opens, so create it here rather than
+     * with the rest of the context on the first picture. It comes last, as
+     * nothing frees it when the open fails. */
+    return ff_mpv_decode_init(s, avctx);
 }
 
 static av_cold void vc1_decode_reset(AVCodecContext *avctx)
@@ -755,6 +780,8 @@ static av_cold void vc1_decode_reset(AVCodecContext *avctx)
     av_freep(&v->blk_mv_type_base);
     av_freep(&v->mv_f_base);
     av_freep(&v->mv_f_next_base);
+    av_refstruct_unref(&v->mv_f_next_ref);
+    av_refstruct_pool_uninit(&v->mv_f_pool);
     av_freep(&v->block);
     av_freep(&v->cbp_base);
     av_freep(&v->ttblk_base);
@@ -771,6 +798,114 @@ av_cold int ff_vc1_decode_end(AVCodecContext *avctx)
     vc1_decode_reset(avctx);
     return ff_mpv_decode_close(avctx);
 }
+
+#if HAVE_THREADS
+static int vc1_update_thread_context(AVCodecContext *dst,
+                                     const AVCodecContext *src)
+{
+    VC1Context *const v              = dst->priv_data;
+    const VC1Context *const v1       = src->priv_data;
+    MpegEncContext *const s          = &v->s;
+    const MpegEncContext *const s1   = &v1->s;
+    int ret;
+
+    if (dst == src)
+        return 0;
+
+    /* Only state the source no longer changes is read here: the source may
+     * still be decoding (see ff_thread_finish_setup() in vc1_decode_frame()).
+     * After setup, a B picture's second field and slice headers, its blocks
+     * and the doubled field linesize keep changing its context, and so do the
+     * blocks of a frame or interlaced frame reference picture, and the field
+     * and slice headers of any picture decoded by a hwaccel. */
+
+    /* sequence header and entry point */
+    memcpy(&v->res_sprite, &v1->res_sprite,
+           (const char *)&v1->finterpflag + sizeof(v1->finterpflag) -
+           (const char *)&v1->res_sprite);
+    v->zz_8x4                = v1->zz_8x4;
+    v->zz_4x8                = v1->zz_4x8;
+    v->hrd_num_leaky_buckets = v1->hrd_num_leaky_buckets;
+    v->resync_marker         = v1->resync_marker;
+    v->broken_link           = v1->broken_link;
+    v->closed_entry          = v1->closed_entry;
+    v->range_mapy_flag       = v1->range_mapy_flag;
+    v->range_mapuv_flag      = v1->range_mapuv_flag;
+    v->range_mapy            = v1->range_mapy;
+    v->range_mapuv           = v1->range_mapuv;
+
+    /* the source dropped its context, with its reference pictures */
+    if (!s1->context_initialized) {
+        if (s->context_initialized)
+            vc1_decode_reset(dst);
+        return 0;
+    }
+
+    if (s->context_initialized &&
+        (s->width != s1->width || s->height != s1->height ||
+         s->chroma_x_shift != s1->chroma_x_shift ||
+         s->chroma_y_shift != s1->chroma_y_shift))
+        vc1_decode_reset(dst);
+    if (!s->context_initialized) {
+        ret = vc1_init_context(dst, 0);
+        if (ret < 0)
+            return ret;
+    }
+    s->h_edge_pos      = s1->h_edge_pos;
+    s->v_edge_pos      = s1->v_edge_pos;
+    s->low_delay       = s1->low_delay;
+    s->workaround_bugs = s1->workaround_bugs;
+
+    ff_mpv_replace_picture(&s->last_pic, &s1->last_pic);
+    ff_mpv_replace_picture(&s->next_pic, &s1->next_pic);
+
+    /* ff_mpv_frame_start() rejects a picture whose stride differs from the
+     * one before, and motion compensation addresses the references with the
+     * current stride. The source's own may still be doubled for a field. */
+    if (s->next_pic.ptr || s->last_pic.ptr) {
+        const AVFrame *ref = (s->next_pic.ptr ? s->next_pic.ptr : s->last_pic.ptr)->f;
+        s->linesize   = ref->linesize[0];
+        s->uvlinesize = ref->linesize[1];
+    }
+
+    /* carried from picture to picture */
+    if (v1->profile < PROFILE_ADVANCED) // Advanced codes it in every header
+        v->rnd = v1->rnd;
+    /* A B field picture reads its anchor's. Taken from after the picture
+     * header, as a slice header can write it again. */
+    v->refdist      = v1->refdist_next;
+    v->refdist_next = v1->refdist_next;
+
+    /* A hwaccel does not read these, and its pictures finish setup before
+     * their second field header changes them. The source clears a hwaccel
+     * that is not thread safe when it finishes, which can be while this
+     * runs, so the pixel format is checked instead. */
+    if (!(av_pix_fmt_desc_get(dst->pix_fmt)->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
+        v->last_use_ic = v1->last_use_ic;
+        v->next_use_ic = v1->next_use_ic;
+        v->aux_use_ic  = v1->aux_use_ic;
+        memcpy(v->last_luty,  v1->last_luty,  sizeof(v->last_luty));
+        memcpy(v->last_lutuv, v1->last_lutuv, sizeof(v->last_lutuv));
+        memcpy(v->aux_luty,   v1->aux_luty,   sizeof(v->aux_luty));
+        memcpy(v->aux_lutuv,  v1->aux_lutuv,  sizeof(v->aux_lutuv));
+        memcpy(v->next_luty,  v1->next_luty,  sizeof(v->next_luty));
+        memcpy(v->next_lutuv, v1->next_lutuv, sizeof(v->next_lutuv));
+        v->curr_use_ic = !v1->curr_use_ic ? NULL :
+                         v1->curr_use_ic == &v1->aux_use_ic ? &v->aux_use_ic : &v->next_use_ic;
+        v->curr_luty   = !v1->curr_luty ? NULL :
+                         v1->curr_luty == v1->aux_luty ? v->aux_luty : v->next_luty;
+        v->curr_lutuv  = !v1->curr_lutuv ? NULL :
+                         v1->curr_lutuv == v1->aux_lutuv ? v->aux_lutuv : v->next_lutuv;
+    }
+
+    /* field flags of the last reference field picture (B field direct mode) */
+    av_refstruct_replace(&v->mv_f_next_ref, v1->mv_f_next_ref);
+    v->mv_f_next[0] = (v->mv_f_next_ref ? v->mv_f_next_ref : v->mv_f_next_base) +
+                      s->b8_stride + 1;
+
+    return 0;
+}
+#endif
 
 /** Decode a VC1/WMV3 frame
  * @todo TODO: Handle VC-1 IDUs (Transport level?)
@@ -793,6 +928,8 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
         int raw_size;
     } *slices = NULL, *tmp;
     unsigned slices_allocated = 0;
+    int setup_finished = 0, frame_started = 0;
+    uint8_t *mv_f = NULL;
 
     v->second_field = 0;
 
@@ -806,6 +943,8 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
     if (buf_size == 0) {
         /* special case for last picture */
         if (s->low_delay == 0 && s->next_pic.ptr) {
+            /* another frame thread may still be finishing it, see below */
+            ff_thread_progress_await(&s->next_pic.ptr->progress, INT_MAX);
             if ((ret = av_frame_ref(pict, s->next_pic.ptr->f)) < 0)
                 return ret;
             ff_mpv_unref_picture(&s->next_pic);
@@ -1005,6 +1144,7 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
         }
     }
     v->first_pic_header_flag = 0;
+    v->refdist_next = v->refdist;
 
     if (avctx->debug & FF_DEBUG_PICT_INFO)
         av_log(v->s.avctx, AV_LOG_DEBUG, "pict_type: %c\n", av_get_picture_type_char(s->pict_type));
@@ -1038,10 +1178,26 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
         goto end;
     }
 
+    /* A reference field picture writes its field flags into a buffer of its
+     * own, which B field pictures read as mv_f_next until the next one; any
+     * other picture writes them into scratch space. A BI picture is a B
+     * picture by now. The buffer is taken first, so that running out of
+     * memory leaves the reference pictures and their flags as they were. */
+    if (v->field_mode && s->pict_type != AV_PICTURE_TYPE_B && !avctx->hwaccel) {
+        mv_f = av_refstruct_pool_get(v->mv_f_pool);
+        if (!mv_f) {
+            ret = AVERROR(ENOMEM);
+            goto err;
+        }
+    }
+
+    frame_started = 1;
     if ((ret = ff_mpv_frame_start(s, avctx)) < 0) {
+        av_refstruct_unref(&mv_f);
         goto err;
     }
 
+    v->progress_row = -1;
     v->s.cur_pic.ptr->field_picture = v->field_mode;
     v->s.cur_pic.ptr->f->flags |= AV_FRAME_FLAG_INTERLACED * (v->fcm != PROGRESSIVE);
     v->s.cur_pic.ptr->f->flags |= AV_FRAME_FLAG_TOP_FIELD_FIRST * !!v->tff;
@@ -1057,6 +1213,33 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
     } else if (v->rptfrm) {
         // repeat frames
         s->cur_pic.ptr->f->repeat_pict = v->rptfrm * 2;
+    }
+
+    if (mv_f) {
+        av_refstruct_unref(&v->mv_f_next_ref);
+        v->mv_f_next_ref = mv_f;
+        v->mv_f[0]       = mv_f + s->b8_stride + 1;
+        v->mv_f_next[0]  = v->mv_f[0];
+    } else {
+        v->mv_f[0] = v->mv_f_base + s->b8_stride + 1;
+    }
+
+    /* Let the next frame thread start once everything it reads is final.
+     * A B picture changes nothing a later picture reads, as the parser
+     * rejects a slice header that repeats it as a reference picture.
+     * A frame or interlaced frame reference picture without slices has
+     * nothing left to change either: later pictures wait for its rows as
+     * they need them.
+     * A reference field picture finishes setup once its second field header
+     * is parsed, which can change the intensity compensation tables. With
+     * slices, the frame thread code does it when the decode has returned,
+     * since a slice may repeat the picture header.
+     * A hwaccel must not be called before setup has finished, so its pictures
+     * all finish here; it does not use the intensity compensation tables. */
+    if (avctx->hwaccel || s->pict_type == AV_PICTURE_TYPE_B ||
+        (!v->field_mode && !n_slices)) {
+        ff_thread_finish_setup(avctx);
+        setup_finished = 1;
     }
 
     if (avctx->hwaccel) {
@@ -1250,6 +1433,10 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
                             goto err;
                         continue;
                     }
+                    if (!setup_finished && n_slices == 1) {
+                        ff_thread_finish_setup(avctx);
+                        setup_finished = 1;
+                    }
                 } else if (get_bits1(&v->gb)) {
                     v->pic_header_flag = 1;
                     if ((header_ret = ff_vc1_parse_frame_header_adv(v, &v->gb)) < 0) {
@@ -1295,10 +1482,8 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
             s->cur_pic.linesize[2] >>= 1;
             s->linesize                      >>= 1;
             s->uvlinesize                    >>= 1;
-            if (v->s.pict_type != AV_PICTURE_TYPE_BI && v->s.pict_type != AV_PICTURE_TYPE_B) {
-                FFSWAP(uint8_t *, v->mv_f_next[0], v->mv_f[0]);
+            if (v->s.pict_type != AV_PICTURE_TYPE_BI && v->s.pict_type != AV_PICTURE_TYPE_B)
                 FFSWAP(uint8_t *, v->mv_f_next[1], v->mv_f[1]);
-            }
         }
         ff_dlog(s->avctx, "Consumed %i/%i bits\n",
                 get_bits_count(&v->gb), v->gb.size_in_bits);
@@ -1341,6 +1526,12 @@ image:
             ff_print_debug_info(s, s->cur_pic.ptr, pict);
             *got_frame = 1;
         } else if (s->last_pic.ptr) {
+            /* This picture may not have needed all of the last one, which
+             * another frame thread can still be finishing: concealment sets
+             * its decode_error_flags at the end, and the debug export reads
+             * all of its tables. Its own output comes before this one, so
+             * waiting for it here costs nothing. */
+            ff_thread_progress_await(&s->last_pic.ptr->progress, INT_MAX);
             if ((ret = av_frame_ref(pict, s->last_pic.ptr->f)) < 0)
                 goto err;
             ff_print_debug_info(s, s->last_pic.ptr, pict);
@@ -1351,6 +1542,11 @@ image:
 end:
     ret = buf_size;
 err:
+    /* A reference picture that fails after it started, in ff_mpv_frame_start()
+     * or later, is never finished by ff_mpv_frame_end(), so a frame thread
+     * waiting for its rows would wait forever. Let it read what is there. */
+    if (ret < 0 && frame_started && s->cur_pic.ptr && s->cur_pic.reference)
+        ff_thread_progress_report(&s->cur_pic.ptr->progress, INT_MAX);
     av_free(buf2);
     for (i = 0; i < n_slices; i++)
         av_free(slices[i].buf);
@@ -1368,8 +1564,10 @@ const FFCodec ff_vc1_decoder = {
     .init           = vc1_decode_init,
     .close          = ff_vc1_decode_end,
     FF_CODEC_DECODE_CB(vc1_decode_frame),
+    UPDATE_THREAD_CONTEXT(vc1_update_thread_context),
     .flush          = ff_mpeg_flush,
-    .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY,
+    .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY |
+                      AV_CODEC_CAP_FRAME_THREADS,
     .hw_configs     = (const AVCodecHWConfigInternal *const []) {
 #if CONFIG_VC1_DXVA2_HWACCEL
                         HWACCEL_DXVA2(vc1),
@@ -1410,8 +1608,10 @@ const FFCodec ff_wmv3_decoder = {
     .init           = vc1_decode_init,
     .close          = ff_vc1_decode_end,
     FF_CODEC_DECODE_CB(vc1_decode_frame),
+    UPDATE_THREAD_CONTEXT(vc1_update_thread_context),
     .flush          = ff_mpeg_flush,
-    .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY,
+    .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY |
+                      AV_CODEC_CAP_FRAME_THREADS,
     .hw_configs     = (const AVCodecHWConfigInternal *const []) {
 #if CONFIG_WMV3_DXVA2_HWACCEL
                         HWACCEL_DXVA2(wmv3),

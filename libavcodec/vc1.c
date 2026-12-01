@@ -889,6 +889,8 @@ int ff_vc1_parse_frame_header_adv(VC1Context *v, GetBitContext* gb)
     int pqindex, lowquant;
     int status;
     int field_mode, fcm;
+    enum AVPictureType pict_type;
+    const int saved_fptype = v->fptype;
 
     v->numref          = 0;
     v->p_frame_skipped = 0;
@@ -904,6 +906,7 @@ int ff_vc1_parse_frame_header_adv(VC1Context *v, GetBitContext* gb)
             goto parse_common_info;
     }
 
+    pict_type  = v->s.pict_type;
     field_mode = 0;
     if (v->interlace) {
         fcm = decode012(gb);
@@ -948,6 +951,21 @@ int ff_vc1_parse_frame_header_adv(VC1Context *v, GetBitContext* gb)
             v->p_frame_skipped = 1;
             break;
         }
+    }
+    /* A slice can repeat the picture header, and a copy that turns a B
+     * picture into a reference picture or back is damaged. Rejecting it here
+     * keeps the picture's type, and keeps a B picture from changing the
+     * intensity compensation tables later pictures take over. FPTYPE also
+     * sets the second field's type, so it goes back as well. */
+    if (v->pic_header_flag &&
+        (pict_type == AV_PICTURE_TYPE_B || pict_type == AV_PICTURE_TYPE_BI) !=
+        (v->s.pict_type == AV_PICTURE_TYPE_B || v->s.pict_type == AV_PICTURE_TYPE_BI)) {
+        if (v->second_field)
+            v->bi_type = pict_type == AV_PICTURE_TYPE_BI;
+        v->s.pict_type     = v->bi_type ? AV_PICTURE_TYPE_B : pict_type;
+        v->p_frame_skipped = 0;
+        v->fptype          = saved_fptype;
+        return AVERROR_INVALIDDATA;
     }
     if (v->tfcntrflag)
         skip_bits(gb, 8);
