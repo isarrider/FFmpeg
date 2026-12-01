@@ -276,8 +276,10 @@ void ff_vc1_mc_1mv(VC1Context *v, int dir)
         }
     }
 
-    /* the 16 luma lines plus filter taps, the 8 chroma lines plus one */
-    ff_vc1_await_ref(v, ref, FFMAX(src_y + 20, 2 * uvsrc_y + 22));
+    /* The 16 luma lines plus the bicubic taps end at src_y + 17, the 8 chroma
+     * lines plus one at chroma line uvsrc_y + 8, which covers luma lines up to
+     * 2 * uvsrc_y + 17. */
+    ff_vc1_await_ref(v, ref, FFMAX(src_y, 2 * uvsrc_y) + 18);
 
     srcY += src_y   * s->linesize   + src_x;
     srcU += uvsrc_y * s->uvlinesize + uvsrc_x;
@@ -564,8 +566,9 @@ void ff_vc1_mc_4mv_luma(VC1Context *v, int n, int dir, int avg)
             src_y = av_clip(src_y, -18, s->avctx->coded_height + 1);
     }
 
-    /* 8 lines plus filter taps, every other line for a field MV */
-    ff_vc1_await_ref(v, ref, src_y + (13 << fieldmv) + 2);
+    /* 8 lines plus the bicubic taps end at src_y + 9; for a field MV in an
+     * interlaced frame, every other line from src_y - 2 to src_y + 18 is read */
+    ff_vc1_await_ref(v, ref, src_y + (fieldmv ? 18 : 15));
 
     srcY += src_y * s->linesize + src_x;
     if (v->field_mode && v->ref_field_type[dir])
@@ -741,7 +744,8 @@ void ff_vc1_mc_4mv_chroma(VC1Context *v, int dir)
         return;
     }
 
-    ff_vc1_await_ref(v, ref, 2 * uvsrc_y + 22);
+    /* the 8 chroma lines plus one end at chroma line uvsrc_y + 8 */
+    ff_vc1_await_ref(v, ref, 2 * uvsrc_y + 18);
 
     srcU += uvsrc_y * s->uvlinesize + uvsrc_x;
     srcV += uvsrc_y * s->uvlinesize + uvsrc_x;
@@ -917,8 +921,9 @@ void ff_vc1_mc_4mv_chroma4(VC1Context *v, int dir, int dir2, int avg)
         }
         if (!srcU)
             return;
-        /* 4 chroma lines plus one, every other line for a field MV */
-        ff_vc1_await_ref(v, ref, 2 * uvsrc_y + (12 << fieldmv) + 2);
+        /* 4 chroma lines plus one, every other line for a field MV: chroma
+         * lines up to uvsrc_y + 4, or uvsrc_y + 8 */
+        ff_vc1_await_ref(v, ref, 2 * uvsrc_y + (fieldmv ? 18 : 14));
         srcU += uvsrc_y * s->uvlinesize + uvsrc_x;
         srcV += uvsrc_y * s->uvlinesize + uvsrc_x;
         uvmx_field[i] = (uvmx_field[i] & 3) << 1;
@@ -1081,7 +1086,8 @@ void ff_vc1_interp_mc(VC1Context *v)
         }
     }
 
-    ff_vc1_await_ref(v, &s->next_pic, FFMAX(src_y + 20, 2 * uvsrc_y + 22));
+    /* as in ff_vc1_mc_1mv() */
+    ff_vc1_await_ref(v, &s->next_pic, FFMAX(src_y, 2 * uvsrc_y) + 18);
 
     srcY += src_y   * s->linesize   + src_x;
     srcU += uvsrc_y * s->uvlinesize + uvsrc_x;
