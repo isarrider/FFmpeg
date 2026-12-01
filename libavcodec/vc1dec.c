@@ -1443,6 +1443,7 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
                             goto err;
                         continue;
                     }
+                    ff_vc1_report_first_field(v);
                     if (!setup_finished && !slice_has_header) {
                         ff_thread_finish_setup(avctx);
                         setup_finished = 1;
@@ -1505,8 +1506,14 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
         }
         if (   !v->field_mode
             && avctx->codec_id != AV_CODEC_ID_WMV3IMAGE
-            && avctx->codec_id != AV_CODEC_ID_VC1IMAGE)
+            && avctx->codec_id != AV_CODEC_ID_VC1IMAGE) {
+            /* Concealment reads the previous picture by rows of the frame,
+             * which for a field-coded one only its second field covers. */
+            if (s->er.error_occurred && s->last_pic.ptr &&
+                s->last_pic.ptr->field_picture)
+                ff_thread_progress_await(&s->last_pic.ptr->progress, INT_MAX);
             ff_er_frame_end(&s->er, NULL);
+        }
     }
 
     ff_mpv_frame_end(s);

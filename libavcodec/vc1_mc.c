@@ -279,7 +279,7 @@ void ff_vc1_mc_1mv(VC1Context *v, int dir)
     /* The 16 luma lines plus the bicubic taps end at src_y + 17, the 8 chroma
      * lines plus one at chroma line uvsrc_y + 8, which covers luma lines up to
      * 2 * uvsrc_y + 17. */
-    ff_vc1_await_ref(v, ref, FFMAX(src_y, 2 * uvsrc_y) + 18);
+    ff_vc1_await_ref(v, ref, FFMAX(src_y, 2 * uvsrc_y) + 18, v->ref_field_type[dir]);
 
     srcY += src_y   * s->linesize   + src_x;
     srcU += uvsrc_y * s->uvlinesize + uvsrc_x;
@@ -568,7 +568,7 @@ void ff_vc1_mc_4mv_luma(VC1Context *v, int n, int dir, int avg)
 
     /* 8 lines plus the bicubic taps end at src_y + 9; for a field MV in an
      * interlaced frame, every other line from src_y - 2 to src_y + 18 is read */
-    ff_vc1_await_ref(v, ref, src_y + (fieldmv ? 18 : 15));
+    ff_vc1_await_ref(v, ref, src_y + (fieldmv ? 18 : 15), v->ref_field_type[dir]);
 
     srcY += src_y * s->linesize + src_x;
     if (v->field_mode && v->ref_field_type[dir])
@@ -745,7 +745,7 @@ void ff_vc1_mc_4mv_chroma(VC1Context *v, int dir)
     }
 
     /* the 8 chroma lines plus one end at chroma line uvsrc_y + 8 */
-    ff_vc1_await_ref(v, ref, 2 * uvsrc_y + 18);
+    ff_vc1_await_ref(v, ref, 2 * uvsrc_y + 18, chroma_ref_type);
 
     srcU += uvsrc_y * s->uvlinesize + uvsrc_x;
     srcV += uvsrc_y * s->uvlinesize + uvsrc_x;
@@ -923,7 +923,7 @@ void ff_vc1_mc_4mv_chroma4(VC1Context *v, int dir, int dir2, int avg)
             return;
         /* 4 chroma lines plus one, every other line for a field MV: chroma
          * lines up to uvsrc_y + 4, or uvsrc_y + 8 */
-        ff_vc1_await_ref(v, ref, 2 * uvsrc_y + (fieldmv ? 18 : 14));
+        ff_vc1_await_ref(v, ref, 2 * uvsrc_y + (fieldmv ? 18 : 14), -1);
         srcU += uvsrc_y * s->uvlinesize + uvsrc_x;
         srcV += uvsrc_y * s->uvlinesize + uvsrc_x;
         uvmx_field[i] = (uvmx_field[i] & 3) << 1;
@@ -1087,7 +1087,8 @@ void ff_vc1_interp_mc(VC1Context *v)
     }
 
     /* as in ff_vc1_mc_1mv() */
-    ff_vc1_await_ref(v, &s->next_pic, FFMAX(src_y, 2 * uvsrc_y) + 18);
+    ff_vc1_await_ref(v, &s->next_pic, FFMAX(src_y, 2 * uvsrc_y) + 18,
+                     v->ref_field_type[1]);
 
     srcY += src_y   * s->linesize   + src_x;
     srcU += uvsrc_y * s->uvlinesize + uvsrc_x;
