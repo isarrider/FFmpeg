@@ -54,7 +54,7 @@ jobs:
           - arch: armv7
             runner: ubuntu-24.04
             packages: gcc-arm-linux-gnueabihf qemu-user
-            configure: --enable-cross-compile --cross-prefix=arm-linux-gnueabihf- --arch=arm --cpu=armv7-a --target-os=linux --target-exec="qemu-arm -L /usr/arm-linux-gnueabihf"
+            configure: --enable-cross-compile --cross-prefix=arm-linux-gnueabihf- --arch=arm --cpu=cortex-a53 --target-os=linux --target-exec="qemu-arm -L /usr/arm-linux-gnueabihf"
           - arch: riscv64
             runner: ubuntu-24.04
             packages: gcc-riscv64-linux-gnu qemu-user
@@ -91,8 +91,15 @@ jobs:
           key: fate-suite-${{ github.run_id }}-${{ strategy.job-index }}
           restore-keys: fate-suite-
 
+      # On failure, the end of config.log also goes into an annotation, which
+      # can be read without signing in to GitHub.
       - name: Configure
-        run: ./configure --samples="$PWD/fate-suite" --disable-doc ${{ matrix.configure }} || { tail -n 50 ffbuild/config.log; exit 1; }
+        run: |
+          if ! ./configure --samples="$PWD/fate-suite" --disable-doc ${{ matrix.configure }} > configure.out 2>&1; then
+            cat configure.out; tail -n 40 ffbuild/config.log
+            echo "::error title=configure ${{ matrix.arch }}::$( (head -n 3 configure.out; tail -n 12 ffbuild/config.log) | cut -c1-400 | sed ':a;N;$!ba;s/\n/%0A/g')"
+            exit 1
+          fi
 
       - name: Update FATE samples
         run: make fate-rsync
@@ -101,6 +108,7 @@ jobs:
         run: make -j"$(nproc)"
 
       - name: Whole FATE suite, 4 frame threads
+        id: full
         if: ${{ matrix.full }}
         run: |
           make -k -j"$(nproc)" fate THREADS=4 THREAD_TYPE=frame > fate.log 2>&1 || true
@@ -113,7 +121,7 @@ jobs:
           echo "::notice title=FATE ${{ matrix.arch }}::all $run tests passed"
 
       - name: VC-1/WMV tests at several frame thread counts
-        if: ${{ !cancelled() }}
+        if: ${{ success() || steps.full.outcome == 'failure' }}
         run: |
           case "${{ matrix.arch }}" in
             x86_64|aarch64) counts="2 8 16"; repeat=5 ;;
