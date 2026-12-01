@@ -492,14 +492,26 @@ void ff_vc1_interp_mc(VC1Context *v);
  */
 
 /**
- * Rows behind the row being decoded that a picture still changes. Its pixels
- * are put one row behind, once the overlap filter has run. The loop filter
- * trails by two rows: while row y is decoded, ff_vc1_i_loop_filter(),
- * ff_vc1_p_loop_filter() and ff_vc1_p_intfr_loop_filter() filter the last
- * edges that touch row y - 2, and no later row changes it. In a field picture
- * these are field rows.
+ * Rows behind the row being decoded that a picture still changes, so that a
+ * reported row is final down to its last line. In a field picture these are
+ * field rows.
+ *
+ * The pixels of a macroblock row are put one row behind, once the overlap
+ * filter has run. The loop filter trails by two rows: while row y is decoded,
+ * ff_vc1_i_loop_filter(), ff_vc1_p_loop_filter() and
+ * ff_vc1_p_intfr_loop_filter() filter the edges of row y - 2, and filtering
+ * its top edge also changes the last line of row y - 3:
+ *
+ *    decoding row y      row y - 3   last line changed by the top edge
+ *                        row y - 2   <- loop filtered now   of row y - 2
+ *                        row y - 1   <- overlap filtered, put
+ *                        row y       <- decoded
+ *
+ * So row y - 3 is the last one that no later row changes. A lag of 2 would
+ * report a row whose last line still changes, and every wait would then have
+ * to ask for one line more than it reads.
  */
-#define VC1_PROGRESS_LAG 2
+#define VC1_PROGRESS_LAG 3
 
 /** Report the rows the macroblock row just decoded has made final. */
 static av_always_inline void ff_vc1_report_row(VC1Context *v)
@@ -572,7 +584,9 @@ static av_always_inline int ff_vc1_ref_progress(const MpegEncContext *s,
 }
 
 /**
- * Wait until a reference picture is final down to a line.
+ * Wait until a reference picture is final down to a line. Reported rows are
+ * final down to their last line (see VC1_PROGRESS_LAG), so last_line is the
+ * last line read; callers may add a line or two of margin.
  * @param last_line lowest luma line about to be read, as the current picture
  *                  addresses it (a field line in a field picture)
  * @param field     in a field picture, the parity of the field it is read from
