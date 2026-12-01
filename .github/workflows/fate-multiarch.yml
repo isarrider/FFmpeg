@@ -1,0 +1,155 @@
+# Multi-architecture FATE for PR #26273 (VC-1/WMV3 frame threading) with the
+# three follow-up patches on top, on two bases:
+#   test/vc1-26273-followups         the PR's own base (upstream 1a0d0fc59)
+#   test/vc1-26273-followups-master  upstream master of 2026-11-30
+#
+# Jobs per base:
+#   x86_64, aarch64   native runners, the whole FATE suite with 4 frame
+#                     threads, then the VC-1/WMV tests repeated at 2, 8 and
+#                     16 frame threads
+#   armv7, riscv64,   cross-compiled and run under qemu-user, VC-1/WMV tests
+#   s390x             only (the whole suite would take hours under qemu);
+#                     s390x is big-endian
+#   TSan, ASan        clang sanitizer builds on x86_64, VC-1/WMV tests at
+#                     1, 4 and 16 frame threads; any report fails the test
+#
+# Fork-only helper: this branch is not meant to be sent upstream.
+name: FATE multiarch
+
+on:
+  push:
+    branches: [ci/windows-build]
+    paths: [.github/workflows/fate-multiarch.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # VC-1 decoding (all FATE_VC1 tests, WMV3 DRM), the rest of the Microsoft
+  # codecs that share the decoder, and the VC-1 DSP assembly check.
+  VC1_TESTS: fate-microsoft fate-checkasm-vc1dsp
+
+jobs:
+  fate:
+    name: ${{ matrix.base }} / ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        base: [pr-base, master]
+        arch: [x86_64, aarch64, armv7, riscv64, s390x, tsan, asan]
+        include:
+          - base: pr-base
+            ref: test/vc1-26273-followups
+          - base: master
+            ref: test/vc1-26273-followups-master
+          - arch: x86_64
+            runner: ubuntu-24.04
+            full: true
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            full: true
+          - arch: armv7
+            runner: ubuntu-24.04
+            packages: gcc-arm-linux-gnueabihf qemu-user
+            configure: --enable-cross-compile --cross-prefix=arm-linux-gnueabihf- --arch=arm --cpu=armv7-a --target-os=linux --target-exec="qemu-arm -L /usr/arm-linux-gnueabihf"
+          - arch: riscv64
+            runner: ubuntu-24.04
+            packages: gcc-riscv64-linux-gnu qemu-user
+            configure: --enable-cross-compile --cross-prefix=riscv64-linux-gnu- --arch=riscv64 --target-os=linux --target-exec="qemu-riscv64 -L /usr/riscv64-linux-gnu"
+          - arch: s390x
+            runner: ubuntu-24.04
+            packages: gcc-s390x-linux-gnu qemu-user
+            configure: --enable-cross-compile --cross-prefix=s390x-linux-gnu- --arch=s390x --target-os=linux --target-exec="qemu-s390x -L /usr/s390x-linux-gnu"
+          - arch: tsan
+            runner: ubuntu-24.04
+            packages: clang
+            configure: --toolchain=clang-tsan
+          - arch: asan
+            runner: ubuntu-24.04
+            packages: clang
+            configure: --toolchain=clang-asan
+    env:
+      TSAN_OPTIONS: halt_on_error=1 exitcode=66
+      ASAN_OPTIONS: detect_leaks=1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm rsync ${{ matrix.packages }}
+
+      - name: Restore FATE samples
+        uses: actions/cache@v4
+        with:
+          path: fate-suite
+          key: fate-suite-${{ github.run_id }}-${{ strategy.job-index }}
+          restore-keys: fate-suite-
+
+      - name: Configure
+        run: ./configure --samples="$PWD/fate-suite" --disable-doc ${{ matrix.configure }} || { tail -n 50 ffbuild/config.log; exit 1; }
+
+      - name: Update FATE samples
+        run: make fate-rsync
+
+      - name: Build
+        run: make -j"$(nproc)"
+
+      - name: Whole FATE suite, 4 frame threads
+        if: ${{ matrix.full }}
+        run: |
+          make -k -j"$(nproc)" fate THREADS=4 THREAD_TYPE=frame > fate.log 2>&1 || true
+          grep -oE '\[[^]]*fate-[^]]*\] Error' fate.log | sed -E 's/.*(fate-[^]]*)\].*/\1/' | sort -u > failed.txt || true
+          run=$(grep -c '^TEST' fate.log || true)
+          if [ -s failed.txt ]; then
+            echo "::error title=FATE ${{ matrix.arch }}::$(wc -l < failed.txt) of $run failed: $(tr '\n' ' ' < failed.txt | cut -c1-3000)"
+            exit 1
+          fi
+          echo "::notice title=FATE ${{ matrix.arch }}::all $run tests passed"
+
+      - name: VC-1/WMV tests at several frame thread counts
+        if: ${{ !cancelled() }}
+        run: |
+          case "${{ matrix.arch }}" in
+            x86_64|aarch64) counts="2 8 16"; repeat=5 ;;
+            tsan|asan)      counts="1 4 16"; repeat=3 ;;
+            *)              counts="1 2 4 8 16"; repeat=2 ;;
+          esac
+          fails=0; runs=0; : > vc1-failed.txt
+          for t in $counts; do
+            for i in $(seq $repeat); do
+              runs=$((runs + 1))
+              if ! make -k -j"$(nproc)" $VC1_TESTS THREADS=$t THREAD_TYPE=frame > vc1.log 2>&1; then
+                fails=$((fails + 1))
+                echo "== $t threads, run $i" >> vc1-failed.txt
+                grep -E 'Error|WARNING: ThreadSanitizer|ERROR: AddressSanitizer|runtime error' vc1.log | head -n 20 >> vc1-failed.txt
+                cat tests/data/fate/*.err 2>/dev/null | head -n 60 >> vc1-failed.txt || true
+              fi
+              grep '^TEST' vc1.log | wc -l > vc1-count.txt
+            done
+          done
+          if [ "$fails" -gt 0 ]; then
+            echo "::error title=VC-1 ${{ matrix.arch }}::$fails of $runs runs failed (threads $counts)"
+            cat vc1-failed.txt
+            exit 1
+          fi
+          echo "::notice title=VC-1 ${{ matrix.arch }}::$runs of $runs runs passed, $(cat vc1-count.txt) tests each (threads $counts)"
+
+      - name: Upload logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fate-${{ matrix.base }}-${{ matrix.arch }}
+          path: |
+            fate.log
+            failed.txt
+            vc1.log
+            vc1-failed.txt
+            ffbuild/config.log
+            tests/data/fate/*.err
+          if-no-files-found: ignore
