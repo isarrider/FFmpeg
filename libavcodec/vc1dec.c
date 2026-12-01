@@ -1504,11 +1504,21 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
         if (   !v->field_mode
             && avctx->codec_id != AV_CODEC_ID_WMV3IMAGE
             && avctx->codec_id != AV_CODEC_ID_VC1IMAGE) {
-            /* Concealment reads the previous picture by rows of the frame,
-             * which for a field-coded one only its second field covers. */
-            if (s->er.error_occurred && s->last_pic.ptr &&
-                s->last_pic.ptr->field_picture)
-                ff_thread_progress_await(&s->last_pic.ptr->progress, INT_MAX);
+            /* Concealment reads the reference pictures by rows of the frame:
+             * is_intra_more_likely() compares against the previous picture,
+             * and concealed blocks are motion compensated from the previous
+             * and, in B pictures, the next picture. For a field-coded
+             * reference, progress below mb_height / 2 only covers its first
+             * field, so wait for it to be complete. Concealment runs whenever
+             * the error count is nonzero, which is also the case when rows
+             * are just missing (e.g. a slice with a damaged repeated header
+             * and all slices after it skipped) without error_occurred set. */
+            if (atomic_load(&s->er.error_count)) {
+                if (s->last_pic.ptr && s->last_pic.ptr->field_picture)
+                    ff_thread_progress_await(&s->last_pic.ptr->progress, INT_MAX);
+                if (s->next_pic.ptr && s->next_pic.ptr->field_picture)
+                    ff_thread_progress_await(&s->next_pic.ptr->progress, INT_MAX);
+            }
             ff_er_frame_end(&s->er, NULL);
         }
     }
