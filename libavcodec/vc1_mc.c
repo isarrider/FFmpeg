@@ -567,8 +567,11 @@ void ff_vc1_mc_4mv_luma(VC1Context *v, int n, int dir, int avg)
     }
 
     /* 8 lines plus the bicubic taps end at src_y + 9; for a field MV in an
-     * interlaced frame, every other line from src_y - 2 to src_y + 18 is read */
-    ff_vc1_await_ref(v, ref, src_y + (fieldmv ? 18 : 15), v->ref_field_type[dir]);
+     * interlaced frame, every other line from src_y - 2 to src_y + 18 is
+     * used. The edge emulation below copies (8 + 3) << 1 = 22 frame lines
+     * from src_y - 2 for it though, the last of which is line src_y + 19 of
+     * the other field: it is never used, but still read, so wait for it. */
+    ff_vc1_await_ref(v, ref, src_y + (fieldmv ? 19 : 15), v->ref_field_type[dir]);
 
     srcY += src_y * s->linesize + src_x;
     if (v->field_mode && v->ref_field_type[dir])
