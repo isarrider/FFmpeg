@@ -1,7 +1,8 @@
 # Multi-architecture FATE for PR #26273 (VC-1/WMV3 frame threading) with the
 # three follow-up patches on top, plus the two fixes from their independent
 # review (concealment waits for field-coded references; one more line for
-# field MVs in edge emulation), on two bases:
+# field MVs in edge emulation) and the progress lag back at 3 rows after
+# superuser404's review, on two bases:
 #   test/vc1-26273-followups         the PR's own base (upstream 1a0d0fc59)
 #   test/vc1-26273-followups-master  upstream master of 2026-11-30
 #
