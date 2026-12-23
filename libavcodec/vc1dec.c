@@ -928,7 +928,7 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
         int raw_size;
     } *slices = NULL, *tmp;
     unsigned slices_allocated = 0;
-    int setup_finished = 0, frame_started = 0;
+    int setup_finished = 0, frame_started = 0, slice_has_header = 0;
     uint8_t *mv_f = NULL;
 
     v->second_field = 0;
@@ -1224,20 +1224,27 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
         v->mv_f[0] = v->mv_f_base + s->b8_stride + 1;
     }
 
+    /* Does a slice repeat the picture header? The first bit after a slice
+     * address is its PIC_HEADER_FLAG. The field marker carries the second
+     * field header instead, which is handled below. */
+    for (i = 0; i < n_slices; i++)
+        if (!(v->field_mode && i == n_slices1 + 1) && show_bits1(&slices[i].gb))
+            slice_has_header = 1;
+
     /* Let the next frame thread start once everything it reads is final.
      * A B picture changes nothing a later picture reads, as the parser
      * rejects a slice header that repeats it as a reference picture.
-     * A frame or interlaced frame reference picture without slices has
-     * nothing left to change either: later pictures wait for its rows as
-     * they need them.
+     * A frame or interlaced frame reference picture has nothing left to
+     * change either, unless a slice repeats the picture header: later
+     * pictures wait for its rows as they need them.
      * A reference field picture finishes setup once its second field header
-     * is parsed, which can change the intensity compensation tables. With
-     * slices, the frame thread code does it when the decode has returned,
-     * since a slice may repeat the picture header.
+     * is parsed, which can change the intensity compensation tables.
+     * If a slice repeats the picture header, the frame thread code finishes
+     * setup when the decode has returned.
      * A hwaccel must not be called before setup has finished, so its pictures
      * all finish here; it does not use the intensity compensation tables. */
     if (avctx->hwaccel || s->pict_type == AV_PICTURE_TYPE_B ||
-        (!v->field_mode && !n_slices)) {
+        (!v->field_mode && !slice_has_header)) {
         ff_thread_finish_setup(avctx);
         setup_finished = 1;
     }
@@ -1433,7 +1440,7 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
                             goto err;
                         continue;
                     }
-                    if (!setup_finished && n_slices == 1) {
+                    if (!setup_finished && !slice_has_header) {
                         ff_thread_finish_setup(avctx);
                         setup_finished = 1;
                     }
