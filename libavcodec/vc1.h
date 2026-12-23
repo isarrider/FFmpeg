@@ -475,11 +475,25 @@ void ff_vc1_interp_mc(VC1Context *v);
  */
 
 /**
- * Rows behind the row being decoded that a picture still changes: its pixels
- * are put one row behind, once the overlap filter has run, and the loop
- * filter runs behind that. In a field picture these are field rows.
+ * Rows behind the row being decoded that a picture still changes, so that a
+ * reported row is final. In a field picture these are field rows.
+ *
+ * The pixels of a macroblock row are put one row behind, once the overlap
+ * filter has run, and the loop filter trails by one more row:
+ *
+ *    while row y is decoded:
+ *      row y - 3   untouched
+ *      row y - 2   last vertical filtering of its bottom edge, then the
+ *                  horizontal filtering; final after this
+ *      row y - 1   overlap filtered and put; its first lines may change with
+ *                  the bottom edge of row y - 2
+ *      row y       decoded
+ *
+ * This is the order of ff_vc1_i_loop_filter() and ff_vc1_p_loop_filter().
+ * ff_vc1_p_intfr_loop_filter() filters the bottom edge of row y - 2 one row
+ * earlier, but its horizontal filtering at the same time as the others.
  */
-#define VC1_PROGRESS_LAG 3
+#define VC1_PROGRESS_LAG 2
 
 /** Report the rows the macroblock row just decoded has made final. */
 static av_always_inline void ff_vc1_report_row(VC1Context *v)
