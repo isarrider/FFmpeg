@@ -4,6 +4,7 @@
 #   test/vc1-26273-followups-v2         the PR's own base (upstream 1a0d0fc59)
 #   test/vc1-26273-followups-v2-master  upstream master of 2026-12-23
 # The first version with six patches is on test/vc1-26273-followups[-master].
+# Kodi fork isarrider/xbmc carries the same two patches as its FFmpeg patch 010.
 #
 # Jobs per base:
 #   x86_64, aarch64   native runners, the whole FATE suite with 4 frame
